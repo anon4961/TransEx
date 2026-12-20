@@ -1,69 +1,150 @@
 // ===================================================================
-// 원문(message.mes)을 범위 지정하여 클립보드 복사 / txt 저장하는 확장
+// 번역문 내보내기 (TransEx)
+//   채팅 메시지의 원문(message.mes)과 번역문을 범위 지정해서
+//   클립보드 복사 / TXT 저장하는 SillyTavern 확장
+//
+// 안전 원칙
+//   - 채팅 데이터와 다른 확장의 저장소는 "읽기만" 한다. (쓰기·삭제 없음)
+//   - 이 확장은 아무것도 저장하지 않는다. (settings.json / localStorage / IndexedDB 쓰기 없음)
+//   - 주기적인 타이머·DOM 감시 없음. 버튼을 눌렀을 때만 동작한다.
+//
+// 번역문을 찾는 순서 (먼저 찾은 것을 사용)
+//   1. extra.original_translation_backup : LLM 번역기(custom 계열)가 '원문 보기' 중 번역문을 옮겨 두는 칸
+//   2. extra.display_text                : 화면 표시용 번역문. 원문과 똑같으면 '원문 보기' 상태로 보고 건너뜀
+//   3. extra.bw_translation              : LLM-Context-Translator 계열의 번역문 칸
+//   4. LLMtranslatorDB (IndexedDB)       : LLM 번역기 계열이 번역할 때마다 남기는 번역 캐시 (읽기 전용 조회)
+//   ※ 1~3이 '원문<>번역문 함께 보기' 형식(HTML)이면 4의 순수 번역문을 먼저 쓰고,
+//     4에 없으면 그 HTML에서 번역 부분만 추출한다.
 // ===================================================================
 
-import { getContext } from '../../../extensions.js';
-
 const EXTENSION_NAME = '번역문 내보내기';
+const VERSION = '1.1.0';
+const NO_TRANSLATION = '(번역 없음)';
+const EMPTY_AFTER_HTML = '(HTML 삭제 후 남은 내용 없음)';
+
+// LLM 번역기(1234anon/llm-translator 및 한국 커뮤니티 수정판들)가 쓰는 번역 캐시 DB
+const LLMT_DB_NAME = 'LLMtranslatorDB';
+const LLMT_STORE = 'translations';
+const LLMT_INDEX = 'originalText';
 
 // ─────────────────────────────────────────────
-// 유틸
+// 공통
 // ─────────────────────────────────────────────
+
+function getCtx() {
+    try {
+        return globalThis.SillyTavern?.getContext?.() ?? null;
+    } catch {
+        return null;
+    }
+}
+
+/** 채팅이 있으면 컨텍스트를, 없으면 안내 후 null */
+function getChatContextOrWarn() {
+    const ctx = getCtx();
+    if (!ctx) {
+        toastr.error('SillyTavern 정보를 읽을 수 없습니다. (실리태번 버전 확인 필요)');
+        return null;
+    }
+    if (!Array.isArray(ctx.chat) || !ctx.chat.length) {
+        toastr.error('현재 채팅이 없습니다.');
+        return null;
+    }
+    return ctx;
+}
 
 function getLastIndex() {
+    const len = getCtx()?.chat?.length ?? 0;
+    return len ? len - 1 : 0;
+}
+
+function getChatId(ctx) {
     try {
-        const ctx = getContext();
-        return ctx?.chat?.length ? ctx.chat.length - 1 : 0;
+        return ctx?.getCurrentChatId?.() ?? null;
     } catch {
-        return 0;
+        return null;
     }
 }
 
-function applyHtmlModeToOriginal(text, htmlMode) {
-    if (!text) return text;
-    if (htmlMode === 'keep') return text;
-
-    let result = text.replace(/```[\s\S]*?```/g, '');
-    result = result.replace(/\{\{img::[^}]*\}\}/gi, '');
-
-    if (htmlMode === 'remove') {
-        let prev;
-        do {
-            prev = result;
-            result = result.replace(/<([A-Za-z][A-Za-z0-9]*)[^>]*>[\s\S]*?<\/\1>/g, '');
-        } while (result !== prev);
-        result = result.replace(/<[^>]+>/g, '');
-        return result.trim() || null;
-    }
-
-    result = result.replace(/<[^>]+>/g, '');
-    return result.trim() || result;
+function asText(value) {
+    return typeof value === 'string' && value.trim() ? value : null;
 }
 
-function applyHtmlModeToTranslation(text, htmlMode) {
-    if (!text) return null;
-    if (htmlMode === 'keep') return text;
-
-    if (htmlMode === 'remove') {
-        let result = text;
-        let prev;
-        do {
-            prev = result;
-            result = result.replace(/<([A-Za-z][A-Za-z0-9]*)[^>]*>[\s\S]*?<\/\1>/g, '');
-        } while (result !== prev);
-        result = result.replace(/<[^>]+>/g, '');
-        result = result.replace(/\{\{img::[^}]*\}\}/gi, '');
-        return result.trim() || null;
+// 버튼 연타로 같은 작업이 겹쳐 실행되지 않게 막는다
+let busy = false;
+async function runExclusive(task) {
+    if (busy) {
+        toastr.info('이전 작업을 처리 중입니다. 잠시 후 다시 눌러주세요.');
+        return;
     }
+    busy = true;
+    try {
+        await task();
+    } catch (err) {
+        console.error(`[${EXTENSION_NAME}]`, err);
+        toastr.error('처리 중 오류가 발생했습니다: ' + (err?.message || err));
+    } finally {
+        busy = false;
+    }
+}
 
-    const tmp = document.createElement('div');
-    tmp.innerHTML = text;
-    ['pre', 'code', 'script', 'style'].forEach(sel => {
-        tmp.querySelectorAll(sel).forEach(el => el.remove());
+// ─────────────────────────────────────────────
+// HTML 옵션 처리 (원문·번역문 공통, 문자열 처리만 사용 → 스크립트/이미지 실행·로딩 없음)
+//   keep   : 그대로
+//   strip  : 코드블록·{{img::}} 삭제 + 태그 기호만 삭제(내용 보존)
+//   remove : 코드블록·{{img::}} 삭제 + 태그와 그 내용까지 삭제
+// ─────────────────────────────────────────────
+
+const RE_CODE_FENCE = /```[\s\S]*?```/g;
+const RE_IMG_MACRO = /\{\{img::[^}]*\}\}/gi;
+const RE_COMMENT = /<!--[\s\S]*?-->/g;
+const RE_CODE_ELEMENT = /<(script|style|pre)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+// 태그 이름에 _ - : . 가 들어간 커스텀 태그(<status_window>, <inner-thought> 등)도 인식
+const RE_PAIRED_TAG = /<([A-Za-z][\w:.-]*)(?:\s[^<>]*)?>[\s\S]*?<\/\1\s*>/gi;
+const RE_BR = /<br\s*\/?>/gi;
+const RE_BLOCK_END = /<\/(?:p|div|li|h[1-6]|blockquote|details|summary|tr)\s*>(?!\n)/gi;
+const RE_ANY_TAG = /<\/?[A-Za-z][\w:.-]*(?:\s[^<>]*)?\/?>/g;
+
+const NAMED_ENTITIES = { nbsp: ' ', lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+
+function decodeEntities(text) {
+    // 한 번만 치환하므로 &amp;lt; 는 "&lt;" 로 남는다 (이중 해석 없음)
+    return text.replace(/&(#\d+|#x[0-9a-f]+|nbsp|lt|gt|quot|apos|amp);/gi, (match, entity) => {
+        const key = entity.toLowerCase();
+        if (key[0] === '#') {
+            const code = key[1] === 'x' ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
+            return Number.isFinite(code) && code > 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : match;
+        }
+        return NAMED_ENTITIES[key] ?? match;
     });
-    let result = tmp.innerText || tmp.textContent || '';
-    result = result.replace(/\{\{img::[^}]*\}\}/gi, '');
-    return result.trim() || result;
+}
+
+function applyHtmlMode(text, htmlMode) {
+    if (typeof text !== 'string' || !text) return '';
+    if (htmlMode === 'keep') return text;
+
+    let result = text
+        .replace(/\r\n?/g, '\n')
+        .replace(RE_CODE_FENCE, '')
+        .replace(RE_IMG_MACRO, '')
+        .replace(RE_COMMENT, '')
+        .replace(RE_CODE_ELEMENT, '');
+
+    if (htmlMode === 'remove') {
+        // 중첩된 태그 대비 반복 (무한 반복 방지용 상한)
+        for (let pass = 0; pass < 50; pass++) {
+            const next = result.replace(RE_PAIRED_TAG, '');
+            if (next === result) break;
+            result = next;
+        }
+    }
+
+    result = result
+        .replace(RE_BR, '\n')
+        .replace(RE_BLOCK_END, '\n')
+        .replace(RE_ANY_TAG, '');
+
+    return decodeEntities(result).trim();
 }
 
 // ─────────────────────────────────────────────
@@ -73,74 +154,321 @@ function applyHtmlModeToTranslation(text, htmlMode) {
 function cleanupWhitespace(text) {
     if (!text || !text.trim()) return text;
     return text
-        .replace(/\r\n/g, '\n')
-        .replace(/\r/g, '\n')
+        .replace(/\r\n?/g, '\n')
         .replace(/[ \t]+$/gm, '')
-        .replace(/^[ \t]+$/gm, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
+}
+
+// ─────────────────────────────────────────────
+// '원문<>번역문 함께 보기' 표시(HTML)에서 번역 부분만 추출
+//   DOMParser 문서는 화면과 분리된 비활성 문서라 스크립트 실행·이미지 로딩이 일어나지 않는다.
+// ─────────────────────────────────────────────
+
+const RE_COMBINED_VIEW = /class="[^"]*\b(?:llm-translator-details|translated_text|original_text)\b/;
+
+function extractTranslatedPart(html) {
+    let doc;
+    try {
+        doc = new DOMParser().parseFromString(`<!doctype html><body>${html}</body>`, 'text/html');
+    } catch {
+        return null;
+    }
+    const body = doc.body;
+    body.querySelectorAll('.original_text').forEach(el => el.remove());
+    body.querySelectorAll('.llmt-para-gap').forEach(el => el.replaceWith('\n'));
+
+    for (const det of body.querySelectorAll('details.llm-translator-details')) {
+        const summary = det.querySelector(':scope > summary');
+        const perLine = !!det.querySelector('.translated_text');
+        if (!perLine && !det.classList.contains('mode-original-first')) {
+            // 통째 접기: summary = 번역문, 나머지 = 원문
+            det.replaceWith(...(summary ? [...summary.childNodes] : []));
+            continue;
+        }
+        if (summary) {
+            // 줄별 표시: 원문 span은 위에서 지웠으니 껍데기만 벗긴다 / 통째 '원문 먼저': summary = 원문
+            if (perLine) summary.replaceWith(...summary.childNodes);
+            else summary.remove();
+        }
+        det.replaceWith(...det.childNodes);
+    }
+    const out = body.innerHTML.trim();
+    return out || null;
+}
+
+// ─────────────────────────────────────────────
+// LLM 번역기 번역 캐시(LLMtranslatorDB) 읽기 전용 조회
+//   - DB가 없으면 절대 새로 만들지 않는다 (만들어지려 하면 즉시 취소)
+//   - 번역기 확장이 DB를 업그레이드하려 하면 즉시 연결을 닫아 양보한다
+//   - 조회가 끝나면 바로 연결을 닫는다
+// ─────────────────────────────────────────────
+
+async function translatorDbExists() {
+    if (typeof indexedDB === 'undefined') return false;
+    if (typeof indexedDB.databases === 'function') {
+        try {
+            const list = await indexedDB.databases();
+            return list.some(info => info?.name === LLMT_DB_NAME);
+        } catch {
+            // 일부 브라우저는 목록 조회를 막는다 → 아래 open 단계에서 판단
+        }
+    }
+    return null; // 알 수 없음
+}
+
+/** @returns {Promise<{db: IDBDatabase|null, status: 'ok'|'absent'|'unavailable'}>} */
+function openTranslatorDbReadOnly() {
+    return new Promise(resolve => {
+        let request;
+        try {
+            request = indexedDB.open(LLMT_DB_NAME);
+        } catch {
+            resolve({ db: null, status: 'unavailable' });
+            return;
+        }
+        let wasMissing = false;
+        request.onupgradeneeded = () => {
+            // DB가 없어서 새로 만들어지려는 상황 → 만들지 않고 취소
+            wasMissing = true;
+            try { request.transaction.abort(); } catch { /* 이미 끝난 경우 */ }
+        };
+        request.onsuccess = () => {
+            const db = request.result;
+            if (wasMissing || !db.objectStoreNames.contains(LLMT_STORE)) {
+                db.close();
+                resolve({ db: null, status: 'absent' });
+                return;
+            }
+            db.onversionchange = () => db.close();
+            resolve({ db, status: 'ok' });
+        };
+        request.onerror = event => {
+            event?.preventDefault?.();
+            resolve({ db: null, status: wasMissing ? 'absent' : 'unavailable' });
+        };
+    });
+}
+
+/**
+ * @param {string[]} keys 번역기가 DB 키로 쓰는 원문 문자열들
+ * @returns {Promise<{status: 'ok'|'absent'|'unavailable'|'skip', map: Map<string,string>}>}
+ */
+async function lookupTranslatorDb(keys) {
+    const map = new Map();
+    const uniqueKeys = [...new Set(keys.filter(k => typeof k === 'string' && k))];
+    if (!uniqueKeys.length) return { status: 'skip', map };
+
+    if (await translatorDbExists() === false) return { status: 'absent', map };
+
+    const { db, status } = await openTranslatorDbReadOnly();
+    if (!db) return { status, map };
+
+    try {
+        await new Promise(resolve => {
+            let tx;
+            try {
+                tx = db.transaction(LLMT_STORE, 'readonly');
+            } catch {
+                resolve();
+                return;
+            }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+            const store = tx.objectStore(LLMT_STORE);
+            if (!store.indexNames.contains(LLMT_INDEX)) return; // 조회 없이 트랜잭션 자동 종료
+            const index = store.index(LLMT_INDEX);
+            for (const key of uniqueKeys) {
+                // 같은 원문이 여러 번 저장돼 있으면 가장 최근(마지막) 기록을 사용
+                const req = index.openCursor(IDBKeyRange.only(key), 'prev');
+                req.onsuccess = () => {
+                    const translation = req.result?.value?.translation;
+                    if (asText(translation)) map.set(key, translation);
+                };
+            }
+        });
+    } finally {
+        db.close();
+    }
+    return { status: 'ok', map };
+}
+
+// ─────────────────────────────────────────────
+// 번역문 찾기
+// ─────────────────────────────────────────────
+
+// substituteParams 로 바뀔 수 있는 매크로 흔적
+const RE_MACRO_HINT = /\{\{|<(?:user|bot|char|charifnotgroup|group)>/i;
+
+const SOURCE_LABEL = {
+    backup: "'원문 보기' 중 백업된 번역문 (original_translation_backup)",
+    display: '표시 중인 번역문 (display_text)',
+    bw: '번역문 칸 (bw_translation)',
+    db: 'LLM 번역기 DB (LLMtranslatorDB)',
+    combined: "'함께 보기' 표시에서 번역 부분만 추출",
+};
+
+const DB_STATUS_LABEL = {
+    ok: '조회함',
+    absent: 'DB 없음 (LLM 번역기 미사용 또는 다른 브라우저/기기에서 번역)',
+    unavailable: '열 수 없음 (브라우저 제한)',
+    skip: '조회 안 함',
+};
+
+function isSameAsOriginal(text, msg) {
+    const trimmed = text.trim();
+    if (trimmed === (msg.mes || '').trim()) return true;
+    const dbKey = asText(msg.extra?.original_text_for_translation);
+    return !!dbKey && trimmed === dbKey.trim();
+}
+
+/**
+ * 번역기가 DB 키로 쓴 원문 = substituteParams(mes). 매크로가 없으면 mes 그대로.
+ * 매크로가 있으면 번역기가 메시지에 기록해 둔 키만 사용한다.
+ * (substituteParams 를 직접 부르면 {{setvar}} 같은 매크로가 변수를 바꿀 수 있어 호출하지 않음)
+ */
+function translatorDbKey(msg) {
+    const mes = asText(msg.mes);
+    if (!mes) return null;
+    if (!RE_MACRO_HINT.test(mes)) return mes;
+    return asText(msg.extra?.original_text_for_translation);
+}
+
+function findTranslationInChat(msg) {
+    const extra = msg.extra && typeof msg.extra === 'object' ? msg.extra : {};
+    const candidates = [
+        ['backup', extra.original_translation_backup],
+        ['display', extra.display_text],
+        ['bw', extra.bw_translation],
+    ];
+    for (const [source, value] of candidates) {
+        const text = asText(value);
+        if (!text) continue;
+        if (isSameAsOriginal(text, msg)) continue; // '원문 보기' 상태라 원문이 들어 있는 경우
+        return { text, source, combined: RE_COMBINED_VIEW.test(text) };
+    }
+    return null;
+}
+
+/**
+ * @param {object[]} messages 채팅 메시지 객체들
+ * @returns {Promise<{results: Map<object, {text: string, source: string}|null>, dbStatus: string}>}
+ */
+async function resolveTranslations(messages) {
+    const results = new Map();
+    const needDb = [];
+
+    for (const msg of messages) {
+        const found = findTranslationInChat(msg);
+        results.set(msg, found ? { text: found.text, source: found.combined ? 'combined' : found.source } : null);
+        if (!found || found.combined) {
+            const key = translatorDbKey(msg);
+            if (key) needDb.push({ msg, key });
+        }
+    }
+
+    let dbStatus = 'skip';
+    if (needDb.length) {
+        const { status, map } = await lookupTranslatorDb(needDb.map(item => item.key));
+        dbStatus = status;
+        for (const { msg, key } of needDb) {
+            const translation = map.get(key);
+            if (translation) results.set(msg, { text: translation, source: 'db' });
+        }
+    }
+
+    for (const [msg, found] of results) {
+        if (found?.source !== 'combined') continue;
+        const extracted = extractTranslatedPart(found.text);
+        if (extracted) results.set(msg, { text: extracted, source: 'combined' });
+    }
+
+    return { results, dbStatus };
+}
+
+// ─────────────────────────────────────────────
+// 숨김 메시지 판단
+// ─────────────────────────────────────────────
+
+/** 화면에서 CSS로 가려진 메시지 번호들 (렌더링된 메시지만 한 번에 조사) */
+function getDomHiddenIds() {
+    const hidden = new Set();
+    document.querySelectorAll('#chat .mes[mesid]').forEach(el => {
+        if (el.style.display === 'none' || getComputedStyle(el).display === 'none') {
+            hidden.add(Number(el.getAttribute('mesid')));
+        }
+    });
+    return hidden;
+}
+
+function passesHiddenFilter(isHidden, hiddenMode) {
+    if (hiddenMode === 'skip') return !isHidden;
+    if (hiddenMode === 'only') return isHidden;
+    return true;
 }
 
 // ─────────────────────────────────────────────
 // 핵심: 범위 내 메시지 수집
 // ─────────────────────────────────────────────
 
-function formatMessage(i, msg, contentMode, htmlMode) {
-    if (contentMode === 'exclude') return null;
-
+function formatMessage(i, msg, contentMode, htmlMode, found) {
     const name = msg.name || (msg.is_user ? '나' : 'AI');
-    const original = applyHtmlModeToOriginal(msg.mes || '', htmlMode) || '';
-    const translation = applyHtmlModeToTranslation(msg.extra?.display_text, htmlMode);
+    const original = applyHtmlMode(msg.mes || '', htmlMode);
 
-    const out = [];
-    if (contentMode === 'original') {
-        if (original) out.push(`[${i}] ${name}:\n${original}\n`);
-    } else if (contentMode === 'translation') {
-        out.push(`[${i}] ${name}:\n${translation ?? '(번역 없음)'}\n`);
-    } else { // 'both'
-        out.push(`[${i}] ${name}:`);
-        out.push(`[원문]\n${original}`);
-        out.push('');
-        out.push(`[번역]\n${translation ?? '(번역 없음)'}`);
-        out.push('');
+    let translation = NO_TRANSLATION;
+    if (found?.text) {
+        translation = applyHtmlMode(found.text, htmlMode) || EMPTY_AFTER_HTML;
     }
-    return out;
+
+    if (contentMode === 'original') {
+        return original ? [`[${i}] ${name}:\n${original}\n`] : null;
+    }
+    if (contentMode === 'translation') {
+        return [`[${i}] ${name}:\n${translation}\n`];
+    }
+    // 'both'
+    return [`[${i}] ${name}:`, `[원문]\n${original}`, '', `[번역]\n${translation}`, ''];
 }
 
-function collectMessages(start, end, modeConf, hiddenMode, htmlMode) {
-    const ctx = getContext();
-    if (!ctx?.chat?.length) {
-        toastr.error('현재 채팅이 없습니다.');
-        return null;
-    }
+async function collectMessages(start, end, modeConf, hiddenMode, htmlMode) {
+    const ctx = getChatContextOrWarn();
+    if (!ctx) return null;
 
     const chat = ctx.chat;
+    const chatId = getChatId(ctx);
     const actualEnd = Math.min(end, chat.length - 1);
-    const lines = [];
+    const domHidden = getDomHiddenIds();
+    const plan = [];
 
     for (let i = start; i <= actualEnd; i++) {
         const msg = chat[i];
         if (!msg) continue;
 
-        const isSystemHidden = !!msg.is_system;
-        const domEl = document.querySelector(`#chat .mes[mesid="${i}"]`);
-        const isDomHidden = domEl
-            ? (domEl.style.display === 'none' || getComputedStyle(domEl).display === 'none')
-            : false;
-        const isHidden = isSystemHidden || isDomHidden;
+        const isHidden = !!msg.is_system || domHidden.has(i);
+        if (!passesHiddenFilter(isHidden, hiddenMode)) continue;
 
-        if (hiddenMode === 'skip' && isHidden) continue;
-        if (hiddenMode === 'only' && !isHidden) continue;
+        const contentMode = modeConf.type === 'bySender'
+            ? (msg.is_user === true ? modeConf.userMode : modeConf.aiMode)
+            : modeConf.mode;
+        if (contentMode === 'exclude') continue;
 
-        let contentMode;
-        if (modeConf.type === 'bySender') {
-            const isUser = msg.is_user === true;
-            contentMode = isUser ? modeConf.userMode : modeConf.aiMode;
-        } else {
-            contentMode = modeConf.mode;
-        }
+        plan.push({ i, msg, contentMode });
+    }
 
-        const formatted = formatMessage(i, msg, contentMode, htmlMode);
+    const { results } = await resolveTranslations(
+        plan.filter(item => item.contentMode !== 'original').map(item => item.msg),
+    );
+
+    // 번역문을 찾는 동안 채팅이 바뀌었으면 결과를 버린다
+    if (getChatId(getCtx()) !== chatId) {
+        toastr.warning('불러오는 중에 채팅이 바뀌어 취소했습니다. 다시 눌러주세요.');
+        return null;
+    }
+
+    const lines = [];
+    for (const { i, msg, contentMode } of plan) {
+        const formatted = formatMessage(i, msg, contentMode, htmlMode, results.get(msg));
         if (formatted) lines.push(...formatted);
     }
 
@@ -148,7 +476,6 @@ function collectMessages(start, end, modeConf, hiddenMode, htmlMode) {
         toastr.warning('선택 범위에 해당하는 메시지가 없습니다.');
         return null;
     }
-
     return lines.join('\n');
 }
 
@@ -156,55 +483,99 @@ function collectMessages(start, end, modeConf, hiddenMode, htmlMode) {
 // 클립보드 복사
 // ─────────────────────────────────────────────
 
-async function copyToClipboard(text) {
+function legacyCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    // 화면 밖·투명 처리 + 16px 글꼴(iOS 확대 방지)
+    ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px;';
+    document.body.appendChild(ta);
+    let ok = false;
     try {
-        await navigator.clipboard.writeText(text);
-        toastr.success('클립보드에 복사되었습니다!');
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        ok = document.execCommand('copy');
     } catch {
+        ok = false;
+    }
+    ta.remove();
+    return ok;
+}
+
+/**
+ * @param {string} text
+ * @param {boolean} afterLoading 방금 비동기로 내용을 불러온 뒤 복사하는 경우 (브라우저가 복사를 막을 수 있음)
+ */
+async function copyToClipboard(text, afterLoading = false) {
+    if (navigator.clipboard?.writeText && window.isSecureContext) {
         try {
-            const ta = document.createElement('textarea');
-            ta.value = text;
-            document.body.appendChild(ta);
-            ta.select();
-            document.execCommand('copy');
-            document.body.removeChild(ta);
-            toastr.success('클립보드에 복사되었습니다! (fallback)');
-        } catch (e2) {
-            toastr.error('클립보드 복사 실패: ' + e2.message);
+            await navigator.clipboard.writeText(text);
+            toastr.success('클립보드에 복사되었습니다!');
+            return true;
+        } catch {
+            // 아래 대체 방식으로
         }
     }
+    if (legacyCopy(text)) {
+        toastr.success('클립보드에 복사되었습니다!');
+        return true;
+    }
+    toastr.warning(afterLoading
+        ? '미리보기에 불러왔지만 브라우저 제한으로 자동 복사가 안 됐습니다. 📋 버튼을 한 번 더 눌러주세요.'
+        : '클립보드 복사에 실패했습니다. 미리보기 내용을 길게 눌러 직접 복사해주세요.');
+    return false;
 }
 
 // ─────────────────────────────────────────────
 // TXT 저장
 // ─────────────────────────────────────────────
 
-function saveAsTxt(text, mode) {
-    const modeLabel = { original: '원문', translation: '번역', both: '원문+번역', '발신자별': '발신자별' }[mode] || mode;
-    const filename = `번역내보내기_${modeLabel}_${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.txt`;
+function saveAsTxt(text, label) {
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+    const filename = `번역내보내기_${label}_${stamp}.txt`;
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    toastr.success(`"${filename}" 으로 저장되었습니다!`);
+    a.remove();
+    // 모바일 브라우저는 다운로드 시작이 늦을 수 있어 URL 해제를 미룬다
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    toastr.success(`"${filename}" 다운로드를 시작했습니다.`);
 }
 
 // ─────────────────────────────────────────────
-// 공통 입력값 파싱
+// 입력값 파싱
 // ─────────────────────────────────────────────
 
-function getInputValues() {
-    let start = parseInt($('#tranexp_start').val());
-    let end   = parseInt($('#tranexp_end').val());
+function getOptionValues() {
+    const hiddenMode = $('#tranexp_hidden').val() || 'skip';
+    const htmlMode = $('#tranexp_html').val() || 'strip';
+    const applyType = $('#tranexp_applytype').val() || 'uniform';
+    const modeConf = applyType === 'bySender'
+        ? {
+            type: 'bySender',
+            userMode: $('#tranexp_user_mode').val() || 'original',
+            aiMode: $('#tranexp_ai_mode').val() || 'translation',
+        }
+        : { type: 'uniform', mode: $('#tranexp_mode').val() || 'translation' };
+    return { hiddenMode, htmlMode, modeConf };
+}
+
+function getRangeValues() {
+    const startRaw = String($('#tranexp_start').val() ?? '').trim();
+    const endRaw = String($('#tranexp_end').val() ?? '').trim();
     const lastIdx = getLastIndex();
 
-    if (isNaN(start) || $('#tranexp_start').val().trim() === '') start = 0;
-    if (isNaN(end)   || $('#tranexp_end').val().trim() === '')   end   = lastIdx;
+    let start = startRaw === '' ? 0 : parseInt(startRaw, 10);
+    let end = endRaw === '' ? lastIdx : parseInt(endRaw, 10);
+    if (Number.isNaN(start)) start = 0;
+    if (Number.isNaN(end)) end = lastIdx;
 
     if (start < 0) start = 0;
     if (end > lastIdx) end = lastIdx;
@@ -215,73 +586,112 @@ function getInputValues() {
 
     $('#tranexp_start').val(start);
     $('#tranexp_end').val(end);
+    return { start, end };
+}
 
-    const hiddenMode = $('#tranexp_hidden').val() || 'skip';
-    const htmlMode   = $('#tranexp_html').val()   || 'strip';
+function getExportLabel(modeConf) {
+    if (modeConf.type === 'bySender') return '발신자별';
+    return { original: '원문', translation: '번역', both: '원문+번역' }[modeConf.mode] || modeConf.mode;
+}
 
-    const applyType = $('#tranexp_applytype').val() || 'uniform';
-    let modeConf;
-    if (applyType === 'bySender') {
-        const userMode = $('#tranexp_user_mode').val() || 'both';
-        const aiMode   = $('#tranexp_ai_mode').val()   || 'both';
-        modeConf = { type: 'bySender', userMode, aiMode };
-    } else {
-        const mode = $('#tranexp_mode').val() || 'translation';
-        modeConf = { type: 'uniform', mode };
-    }
-    return { start, end, modeConf, hiddenMode, htmlMode };
+/** 범위·옵션대로 새로 수집해서 미리보기에 넣고 반환 */
+async function loadFromInputs() {
+    if (!getChatContextOrWarn()) return null;
+    const range = getRangeValues();
+    if (!range) return null;
+    const { hiddenMode, htmlMode, modeConf } = getOptionValues();
+    const text = await collectMessages(range.start, range.end, modeConf, hiddenMode, htmlMode);
+    if (text !== null) $('#tranexp_preview').val(text);
+    return text;
 }
 
 // ─────────────────────────────────────────────
-// 단어 치환
+// 단어 치환 (미리보기 내용에만 적용, 채팅 데이터는 그대로)
 // ─────────────────────────────────────────────
-
-let slotIdCounter = 0;
-
-function escapeRegExp(str) {
-    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 function applySlotReplacement($slot) {
     const $preview = $('#tranexp_preview');
-    const current = $preview.val();
+    const current = String($preview.val() ?? '');
     if (!current.trim()) {
         toastr.warning("먼저 '불러오기'로 미리보기에 내용을 표시하세요.");
         return;
     }
-    const from = $slot.find('.tranexp_slot_from').val();
-    const to = $slot.find('.tranexp_slot_to').val() ?? '';
-    if (from === '' || from == null) {
+    const from = String($slot.find('.tranexp_slot_from').val() ?? '');
+    const to = String($slot.find('.tranexp_slot_to').val() ?? '');
+    if (!from) {
         toastr.warning('찾을 단어를 입력하세요.');
         return;
     }
-    const re = new RegExp(escapeRegExp(from), 'g');
-    const replaced = current.replace(re, to);
-    if (replaced === current) {
+    // split/join: 정규식·$ 기호 해석 없이 글자 그대로 치환
+    const parts = current.split(from);
+    const count = parts.length - 1;
+    if (!count) {
         toastr.info('바꿀 대상이 없습니다.');
         return;
     }
-    $preview.prop('readonly', false);
-    $preview.val(replaced);
-    $preview.prop('readonly', true);
-    toastr.success('치환 적용됨');
+    $preview.val(parts.join(to));
+    toastr.success(`${count}곳 치환 적용됨`);
 }
 
 function addReplacementSlot() {
-    const id = ++slotIdCounter;
-    const slotHtml = `
-<div class="tranexp_slot" data-id="${id}">
+    $('#tranexp_slot_list').append(`
+<div class="tranexp_slot">
     <input type="text" class="tranexp_slot_from" placeholder="찾을 단어" />
     <span class="tranexp_slot_arrow">→</span>
     <input type="text" class="tranexp_slot_to" placeholder="바꿀 단어" />
     <button class="tranexp_slot_btn tranexp_slot_apply" title="지금 미리보기에 치환 적용">✓</button>
     <button class="tranexp_slot_btn tranexp_slot_delete" title="슬롯 삭제">✗</button>
-</div>`;
-    const $slot = $(slotHtml);
-    $('#tranexp_slot_list').append($slot);
+</div>`);
+}
 
-    $slot.find('.tranexp_slot_apply').on('click', () => applySlotReplacement($slot));
-    $slot.find('.tranexp_slot_delete').on('click', () => $slot.remove());
+// ─────────────────────────────────────────────
+// 진단 (모바일에서 원인 확인용, 읽기만 함)
+// ─────────────────────────────────────────────
+
+function describeField(value) {
+    if (value === undefined) return '없음';
+    if (value === null) return 'null';
+    if (typeof value !== 'string') return `문자열 아님 (${typeof value})`;
+    if (!value.trim()) return '빈 문자열';
+    const head = value.slice(0, 40).replace(/\n/g, '⏎');
+    return `있음 (${value.length}자) "${head}${value.length > 40 ? '…' : ''}"`;
+}
+
+async function buildDiagnostics(idx) {
+    const ctx = getChatContextOrWarn();
+    if (!ctx) return null;
+    const msg = ctx.chat[idx];
+    if (!msg) {
+        toastr.warning(`${idx}번 메시지가 없습니다.`);
+        return null;
+    }
+    const extra = msg.extra && typeof msg.extra === 'object' ? msg.extra : {};
+    const domHidden = getDomHiddenIds().has(idx);
+    const yesNo = v => (v ? '예' : '아니오');
+    const sameAsOriginal = v => (asText(v) ? ` / 원문과 같음: ${yesNo(isSameAsOriginal(v, msg))}` : '');
+    const combinedMark = v => (asText(v) ? ` / 함께보기 HTML: ${yesNo(RE_COMBINED_VIEW.test(v))}` : '');
+
+    const key = translatorDbKey(msg);
+    const db = await lookupTranslatorDb(key ? [key] : []);
+    const dbText = key ? db.map.get(key) : undefined;
+    const { results, dbStatus } = await resolveTranslations([msg]);
+    const chosen = results.get(msg);
+
+    const lines = [
+        `[TransEx 진단] v${VERSION} / 메시지 #${idx} (전체 ${ctx.chat.length}개)`,
+        `발신: ${msg.is_user ? '유저' : 'AI'} / 숨김(is_system): ${yesNo(msg.is_system)} / 화면 숨김(CSS): ${yesNo(domHidden)}`,
+        `스와이프: ${Number.isInteger(msg.swipe_id) ? msg.swipe_id + 1 : '-'} / ${Array.isArray(msg.swipes) ? msg.swipes.length : '-'}`,
+        `원문(mes): ${describeField(msg.mes)}`,
+        `display_text: ${describeField(extra.display_text)}${sameAsOriginal(extra.display_text)}${combinedMark(extra.display_text)}`,
+        `original_translation_backup: ${describeField(extra.original_translation_backup)}${combinedMark(extra.original_translation_backup)}`,
+        `bw_translation: ${describeField(extra.bw_translation)}`,
+        `original_text_for_translation: ${describeField(extra.original_text_for_translation)}${asText(extra.original_text_for_translation) ? ` / 원문과 같음: ${yesNo(extra.original_text_for_translation.trim() === (msg.mes || '').trim())}` : ''}`,
+        `DB 조회 키: ${key ? (key === msg.mes ? '원문 그대로' : '번역기가 기록한 키') : '없음 (매크로 포함 원문 + 기록된 키 없음)'}`,
+        `LLMtranslatorDB: ${DB_STATUS_LABEL[db.status] || db.status}${db.status === 'ok' ? ` / 이 메시지 번역: ${describeField(dbText)}` : ''}`,
+        `→ 내보낼 번역문 출처: ${chosen ? SOURCE_LABEL[chosen.source] : NO_TRANSLATION}${dbStatus !== 'skip' ? ` (DB: ${DB_STATUS_LABEL[dbStatus] || dbStatus})` : ''}`,
+        `→ 번역문 앞부분: ${chosen ? describeField(chosen.text) : '-'}`,
+    ];
+    return lines.join('\n');
 }
 
 // ─────────────────────────────────────────────
@@ -289,55 +699,51 @@ function addReplacementSlot() {
 // ─────────────────────────────────────────────
 
 function handleLoadPreview() {
-    const vals = getInputValues();
-    if (!vals) return;
-    const text = collectMessages(vals.start, vals.end, vals.modeConf, vals.hiddenMode, vals.htmlMode);
-    if (text !== null) $('#tranexp_preview').val(text);
+    runExclusive(loadFromInputs);
 }
 
 function handleLoadLastAiMessage() {
-    const ctx = getContext();
-    if (!ctx?.chat?.length) {
-        toastr.error('현재 채팅이 없습니다.');
-        return;
-    }
+    runExclusive(async () => {
+        const ctx = getChatContextOrWarn();
+        if (!ctx) return;
 
-    const chat = ctx.chat;
-    let targetIdx = -1;
-    for (let i = chat.length - 1; i >= 0; i--) {
-        const msg = chat[i];
-        if (!msg) continue;
-        if (msg.is_user !== true) {
+        const { hiddenMode, htmlMode, modeConf } = getOptionValues();
+        const domHidden = getDomHiddenIds();
+        const chat = ctx.chat;
+        let targetIdx = -1;
+        for (let i = chat.length - 1; i >= 0; i--) {
+            const msg = chat[i];
+            if (!msg || msg.is_user === true) continue;
+            if (!passesHiddenFilter(!!msg.is_system || domHidden.has(i), hiddenMode)) continue;
             targetIdx = i;
             break;
         }
-    }
 
-    if (targetIdx === -1) {
-        toastr.warning('AI 메시지를 찾을 수 없습니다.');
-        return;
-    }
+        if (targetIdx === -1) {
+            toastr.warning('조건에 맞는 AI 메시지를 찾을 수 없습니다.');
+            return;
+        }
 
-    $('#tranexp_start').val(targetIdx);
-    $('#tranexp_end').val(targetIdx);
+        $('#tranexp_start').val(targetIdx);
+        $('#tranexp_end').val(targetIdx);
 
-    const vals = getInputValues();
-    if (!vals) return;
-    const text = collectMessages(targetIdx, targetIdx, vals.modeConf, vals.hiddenMode, vals.htmlMode);
-    if (text !== null) {
-        $('#tranexp_preview').val(text);
-        toastr.success(`마지막 AI 메시지(${targetIdx}번)를 불러왔습니다.`);
-    }
+        const text = await collectMessages(targetIdx, targetIdx, modeConf, hiddenMode, htmlMode);
+        if (text !== null) {
+            $('#tranexp_preview').val(text);
+            toastr.success(`마지막 AI 메시지(${targetIdx}번)를 불러왔습니다.`);
+        }
+    });
 }
 
 function handleCleanup() {
     const $preview = $('#tranexp_preview');
-    const current = $preview.val();
-    if (!current.trim()) { toastr.warning('미리보기에 내용이 없습니다.'); return; }
+    const current = String($preview.val() ?? '');
+    if (!current.trim()) {
+        toastr.warning('미리보기에 내용이 없습니다.');
+        return;
+    }
     const cleaned = cleanupWhitespace(current);
-    $preview.prop('readonly', false);
     $preview.val(cleaned);
-    $preview.prop('readonly', true);
     if (cleaned.length < current.length) {
         toastr.success('공백 정리 완료!');
     } else {
@@ -345,36 +751,69 @@ function handleCleanup() {
     }
 }
 
-function getTextForExport(vals) {
-    const preview = $('#tranexp_preview').val();
-    if (preview && preview.trim()) return preview;
-    return collectMessages(vals.start, vals.end, vals.modeConf, vals.hiddenMode, vals.htmlMode);
-}
-
 function handleCopy() {
-    const vals = getInputValues();
-    if (!vals) return;
-    const text = getTextForExport(vals);
-    if (text) copyToClipboard(text);
+    const preview = String($('#tranexp_preview').val() ?? '');
+    if (preview.trim()) {
+        // 미리보기 내용이 있으면 기다림 없이 바로 복사 (모바일 브라우저의 복사 제한 회피)
+        copyToClipboard(preview);
+        return;
+    }
+    runExclusive(async () => {
+        const text = await loadFromInputs();
+        if (text) await copyToClipboard(text, true);
+    });
 }
 
 function handleSave() {
-    const vals = getInputValues();
-    if (!vals) return;
-    const text = getTextForExport(vals);
-    if (text) {
-        const label = vals.modeConf.type === 'bySender'
-            ? '발신자별'
-            : vals.modeConf.mode;
-        saveAsTxt(text, label);
+    const label = getExportLabel(getOptionValues().modeConf);
+    const preview = String($('#tranexp_preview').val() ?? '');
+    if (preview.trim()) {
+        saveAsTxt(preview, label);
+        return;
     }
+    runExclusive(async () => {
+        const text = await loadFromInputs();
+        if (text) saveAsTxt(text, label);
+    });
+}
+
+function handleDiagnose() {
+    runExclusive(async () => {
+        const raw = String($('#tranexp_diag_idx').val() ?? '').trim();
+        const idx = raw === '' ? getLastIndex() : parseInt(raw, 10);
+        if (Number.isNaN(idx) || idx < 0) {
+            toastr.warning('메시지 번호를 확인해주세요.');
+            return;
+        }
+        $('#tranexp_diag_idx').val(idx);
+        const report = await buildDiagnostics(idx);
+        if (report) $('#tranexp_diag_out').val(report);
+    });
+}
+
+function handleDiagnoseCopy() {
+    const report = String($('#tranexp_diag_out').val() ?? '');
+    if (!report.trim()) {
+        toastr.warning('먼저 진단을 실행하세요.');
+        return;
+    }
+    copyToClipboard(report);
+}
+
+function handleChatChanged() {
+    const $preview = $('#tranexp_preview');
+    if (String($preview.val() ?? '').trim()) {
+        $preview.val('');
+        toastr.info('채팅이 바뀌어 미리보기를 비웠습니다.', EXTENSION_NAME, { timeOut: 2500 });
+    }
+    $('#tranexp_diag_out').val('');
 }
 
 // ─────────────────────────────────────────────
 // UI 세팅패널 주입
 // ─────────────────────────────────────────────
 
-async function loadSettingsUI() {
+function loadSettingsUI() {
     const settingsHtml = `
 <div id="tranexp_settings" class="extension_settings">
     <div class="inline-drawer">
@@ -388,14 +827,13 @@ async function loadSettingsUI() {
             <div class="tranexp_row">
                 <span class="tranexp_label">메시지 범위</span>
                 <div class="tranexp_range_wrap">
-                    <input id="tranexp_start" type="number" min="0" placeholder="시작" class="tranexp_num_input" />
+                    <input id="tranexp_start" type="number" min="0" inputmode="numeric" placeholder="시작" class="tranexp_num_input" />
                     <span>~</span>
-                    <input id="tranexp_end" type="number" min="0" placeholder="끝" class="tranexp_num_input" />
+                    <input id="tranexp_end" type="number" min="0" inputmode="numeric" placeholder="끝" class="tranexp_num_input" />
                     <button id="tranexp_btn_fillmax" class="menu_button tranexp_small_btn" title="끝 번호를 마지막 메시지로 채우기">마지막</button>
                 </div>
             </div>
 
-            <!-- 옵션 그리드 -->
             <!-- 옵션 그리드 (드롭다운) -->
             <div class="tranexp_grid">
 
@@ -413,7 +851,7 @@ async function loadSettingsUI() {
                 </select>
 
                 <span class="tranexp_grid_label" id="tranexp_uniform_label">내보낼 내용</span>
-                <select id="tranexp_mode" class="tranexp_select" data-row="uniform">
+                <select id="tranexp_mode" class="tranexp_select">
                     <option value="translation" selected>번역문만</option>
                     <option value="original">원문만</option>
                     <option value="both">원문+번역</option>
@@ -450,19 +888,19 @@ async function loadSettingsUI() {
                 <button id="tranexp_btn_preview" class="menu_button tranexp_small_btn">불러오기</button>
                 <button id="tranexp_btn_last_ai" class="menu_button tranexp_small_btn" title="가장 최신 AI 메시지만 불러오기">🤖 마지막 메시지</button>
             </div>
-            <textarea id="tranexp_preview" class="tranexp_preview_area" readonly placeholder="'불러오기' 버튼을 눌러 내용을 확인하세요."></textarea>
+            <textarea id="tranexp_preview" class="tranexp_textarea" readonly placeholder="'불러오기' 버튼을 눌러 내용을 확인하세요."></textarea>
             <div class="tranexp_clear_row">
                 <button id="tranexp_btn_cleanup" class="menu_button tranexp_small_btn tranexp_clear_btn">🧹 공백 정리</button>
                 <button id="tranexp_btn_clear" class="menu_button tranexp_small_btn tranexp_clear_btn">🗑 비우기</button>
             </div>
 
             <!-- 단어 치환 (접힘 메뉴) -->
-            <div class="tranexp_replace_wrap">
-                <div class="tranexp_replace_header" id="tranexp_replace_toggle">
-                    <span class="tranexp_replace_arrow">▶</span>
+            <div class="tranexp_fold_wrap">
+                <div class="tranexp_fold_header">
+                    <span class="tranexp_fold_arrow">▶</span>
                     <b>단어 치환</b>
                 </div>
-                <div class="tranexp_replace_body" id="tranexp_replace_body" style="display:none;">
+                <div class="tranexp_fold_body" style="display:none;">
                     <div id="tranexp_slot_list"></div>
                     <button id="tranexp_btn_add_slot" class="menu_button tranexp_small_btn">＋ 슬롯 추가</button>
                 </div>
@@ -474,11 +912,29 @@ async function loadSettingsUI() {
                 <button id="tranexp_btn_save" class="menu_button">💾 TXT 저장</button>
             </div>
 
+            <!-- 번역 진단 (접힘 메뉴) -->
+            <div class="tranexp_fold_wrap">
+                <div class="tranexp_fold_header">
+                    <span class="tranexp_fold_arrow">▶</span>
+                    <b>번역 진단 (문제 확인용)</b>
+                </div>
+                <div class="tranexp_fold_body" style="display:none;">
+                    <div class="tranexp_row">
+                        <span class="tranexp_diag_label">메시지 번호</span>
+                        <input id="tranexp_diag_idx" type="number" min="0" inputmode="numeric" placeholder="마지막" class="tranexp_num_input" />
+                        <button id="tranexp_btn_diag" class="menu_button tranexp_small_btn">진단</button>
+                        <button id="tranexp_btn_diag_copy" class="menu_button tranexp_small_btn">결과 복사</button>
+                    </div>
+                    <textarea id="tranexp_diag_out" class="tranexp_textarea tranexp_diag_area" readonly placeholder="번역문이 '(번역 없음)'으로 나오는 메시지 번호를 넣고 '진단'을 누르면, 번역문이 어디에 있는지(또는 없는지) 표시됩니다. 채팅 데이터는 바꾸지 않습니다."></textarea>
+                </div>
+            </div>
+
         </div>
     </div>
 </div>`;
 
     $('#extensions_settings').append(settingsHtml);
+    const $root = $('#tranexp_settings');
 
     $('#tranexp_btn_fillmax').on('click', () => {
         $('#tranexp_end').val(getLastIndex());
@@ -487,40 +943,50 @@ async function loadSettingsUI() {
     $('#tranexp_btn_preview').on('click', handleLoadPreview);
     $('#tranexp_btn_last_ai').on('click', handleLoadLastAiMessage);
     $('#tranexp_btn_cleanup').on('click', handleCleanup);
-
-    $('#tranexp_replace_toggle').on('click', () => {
-        const $body = $('#tranexp_replace_body');
-        const isHidden = $body.is(':hidden');
-        $body.toggle();
-        $('.tranexp_replace_arrow').text(isHidden ? '▼' : '▶');
-    });
-    $('#tranexp_btn_add_slot').on('click', addReplacementSlot);
-
     $('#tranexp_btn_clear').on('click', () => {
         $('#tranexp_preview').val('');
         toastr.info('미리보기를 비웠습니다.');
     });
 
+    $root.on('click', '.tranexp_fold_header', function () {
+        const $body = $(this).next('.tranexp_fold_body');
+        const willOpen = $body.is(':hidden');
+        $body.toggle(willOpen);
+        $(this).find('.tranexp_fold_arrow').text(willOpen ? '▼' : '▶');
+    });
+
+    $('#tranexp_btn_add_slot').on('click', addReplacementSlot);
+    $('#tranexp_slot_list')
+        .on('click', '.tranexp_slot_apply', function () {
+            applySlotReplacement($(this).closest('.tranexp_slot'));
+        })
+        .on('click', '.tranexp_slot_delete', function () {
+            $(this).closest('.tranexp_slot').remove();
+        });
+
     $('#tranexp_applytype').on('change', function () {
         const isBySender = $(this).val() === 'bySender';
-        if (isBySender) {
-            $('#tranexp_uniform_label, #tranexp_mode').hide();
-            $('.tranexp_sender_row').show();
-        } else {
-            $('#tranexp_uniform_label, #tranexp_mode').show();
-            $('.tranexp_sender_row').hide();
-        }
+        $('#tranexp_uniform_label, #tranexp_mode').toggle(!isBySender);
+        $('.tranexp_sender_row').toggle(isBySender);
     });
 
     $('#tranexp_btn_copy').on('click', handleCopy);
     $('#tranexp_btn_save').on('click', handleSave);
+    $('#tranexp_btn_diag').on('click', handleDiagnose);
+    $('#tranexp_btn_diag_copy').on('click', handleDiagnoseCopy);
 }
 
 // ─────────────────────────────────────────────
 // 초기화
 // ─────────────────────────────────────────────
 
-jQuery(async () => {
-    await loadSettingsUI();
-    console.log(`[${EXTENSION_NAME}] 로드 완료`);
+jQuery(() => {
+    if (document.getElementById('tranexp_settings')) return; // 중복 주입 방지
+    loadSettingsUI();
+
+    const ctx = getCtx();
+    if (ctx?.eventSource && ctx?.eventTypes?.CHAT_CHANGED) {
+        ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, handleChatChanged);
+    }
+    console.log(`[${EXTENSION_NAME}] v${VERSION} 로드 완료`);
 });
