@@ -13,12 +13,13 @@
 //   2. extra.display_text                : 화면 표시용 번역문. 원문과 똑같으면 '원문 보기' 상태로 보고 건너뜀
 //   3. extra.bw_translation              : LLM-Context-Translator 계열의 번역문 칸
 //   4. LLMtranslatorDB (IndexedDB)       : LLM 번역기 계열이 번역할 때마다 남기는 번역 캐시 (읽기 전용 조회)
-//   ※ 1~3이 '원문<>번역문 함께 보기' 형식(HTML)이면 4의 순수 번역문을 먼저 쓰고,
-//     4에 없으면 그 HTML에서 번역 부분만 추출한다.
+//   ※ 1~3이 '원문<>번역문 함께 보기' 형식(HTML)이면
+//     - '번역문만' : 4의 순수 번역문을 먼저 쓰고, 4에 없으면 그 HTML에서 번역 부분만 추출
+//     - '원문+번역': [번역] 아래에 문단별로 [원문 줄 → 번역 줄] 짝을 지어 표시
 // ===================================================================
 
 const EXTENSION_NAME = '번역문 내보내기';
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const NO_TRANSLATION = '(번역 없음)';
 const EMPTY_AFTER_HTML = '(HTML 삭제 후 남은 내용 없음)';
 
@@ -91,14 +92,20 @@ async function runExclusive(task) {
 // ─────────────────────────────────────────────
 // HTML 옵션 처리 (원문·번역문 공통, 문자열 처리만 사용 → 스크립트/이미지 실행·로딩 없음)
 //   keep   : 그대로
-//   strip  : 코드블록·{{img::}} 삭제 + 태그 기호만 삭제(내용 보존)
-//   remove : 코드블록·{{img::}} 삭제 + 태그와 그 내용까지 삭제
+//   strip  : ``` 기호 줄·{{img::}} 삭제 + 태그 기호만 삭제(내용 보존)
+//   remove : ``` 기호 줄·{{img::}} 삭제 + 태그와 그 내용까지 삭제
+//   ※ 코드블록(```) 안은 LLM이 꾸밈용으로 쓰는 RP 내용이라 지우지 않는다.
+//     안에 든 HTML은 위 규칙(strip: 태그만 / remove: 태그+내용)대로 처리된다.
 // ─────────────────────────────────────────────
 
-const RE_CODE_FENCE = /```[\s\S]*?```/g;
+// ```언어 … ``` → 안의 내용만 남김 (한 줄짜리 ```x``` 도 x 만 남김)
+const RE_CODE_FENCE = /```(?:[\w+.-]*[ \t]*\n)?([\s\S]*?)\n?```/g;
+// 짝이 맞지 않아 남은 ``` 기호 줄
+const RE_LONE_FENCE = /^[ \t]*```[\w+.-]*[ \t]*(?:\n|$)/gm;
 const RE_IMG_MACRO = /\{\{img::[^}]*\}\}/gi;
 const RE_COMMENT = /<!--[\s\S]*?-->/g;
-const RE_CODE_ELEMENT = /<(script|style|pre)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+// 스타일·스크립트 코드는 읽을 내용이 아니므로 내용째 삭제
+const RE_CODE_ELEMENT = /<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 // 태그 이름에 _ - : . 가 들어간 커스텀 태그(<status_window>, <inner-thought> 등)도 인식
 const RE_PAIRED_TAG = /<([A-Za-z][\w:.-]*)(?:\s[^<>]*)?>[\s\S]*?<\/\1\s*>/gi;
 const RE_BR = /<br\s*\/?>/gi;
@@ -125,7 +132,8 @@ function applyHtmlMode(text, htmlMode) {
 
     let result = text
         .replace(/\r\n?/g, '\n')
-        .replace(RE_CODE_FENCE, '')
+        .replace(RE_CODE_FENCE, '$1')
+        .replace(RE_LONE_FENCE, '')
         .replace(RE_IMG_MACRO, '')
         .replace(RE_COMMENT, '')
         .replace(RE_CODE_ELEMENT, '');
@@ -175,7 +183,11 @@ function extractTranslatedPart(html) {
         return null;
     }
     const body = doc.body;
-    body.querySelectorAll('.original_text').forEach(el => el.remove());
+    body.querySelectorAll('.original_text').forEach(el => {
+        // 펼침: <span 번역><br><span 원문> → 원문 앞 줄바꿈도 함께 제거
+        if (el.previousSibling?.nodeName === 'BR') el.previousSibling.remove();
+        el.remove();
+    });
     body.querySelectorAll('.llmt-para-gap').forEach(el => el.replaceWith('\n'));
 
     for (const det of body.querySelectorAll('details.llm-translator-details')) {
@@ -195,6 +207,67 @@ function extractTranslatedPart(html) {
     }
     const out = body.innerHTML.trim();
     return out || null;
+}
+
+/**
+ * '원문+번역' 모드용: 함께 보기 표시를 문단별 [원문 줄 → 번역 줄] 짝으로 바꾼다.
+ * 번역기가 씌운 껍데기(details/summary/span)만 벗기고, 내용 속 HTML은 그대로 둔다
+ * (이후 HTML 옵션이 내용 속 HTML만 처리). 실패하면 원래 HTML을 돌려준다.
+ */
+function combinedToPairs(html) {
+    try {
+        return combinedToPairsInner(html);
+    } catch (err) {
+        console.warn(`[${EXTENSION_NAME}] 함께 보기 변환 실패, 원래 표시를 그대로 사용`, err);
+        return html;
+    }
+}
+
+function combinedToPairsInner(html) {
+    const doc = new DOMParser().parseFromString(`<!doctype html><body>${html}</body>`, 'text/html');
+    const body = doc.body;
+    const pair = (orig, trans) => [orig.trim(), trans.trim()].filter(Boolean).join('\n');
+    const htmlOf = nodes => {
+        const box = doc.createElement('div');
+        nodes.forEach(node => box.append(node.cloneNode(true)));
+        return box.innerHTML;
+    };
+
+    body.querySelectorAll('.llmt-para-gap').forEach(el => el.replaceWith('\n'));
+
+    for (const det of body.querySelectorAll('details.llm-translator-details')) {
+        const trans = det.querySelector('.translated_text');
+        const orig = det.querySelector('.original_text');
+        if (trans || orig) {
+            // 줄별 접기 / 줄별 '원문 먼저'
+            det.outerHTML = pair(orig?.innerHTML ?? '', trans?.innerHTML ?? '');
+            continue;
+        }
+        // 통째 표시: 접기면 summary = 번역, '원문 먼저'면 summary = 원문
+        const summary = det.querySelector(':scope > summary');
+        const summaryHtml = summary ? summary.innerHTML : '';
+        const restHtml = htmlOf([...det.childNodes].filter(node => node !== summary));
+        det.outerHTML = det.classList.contains('mode-original-first')
+            ? pair(summaryHtml, restHtml)
+            : pair(restHtml, summaryHtml);
+    }
+
+    // 펼침: <span 번역><br><span 원문>
+    for (const trans of body.querySelectorAll('.translated_text')) {
+        const br = trans.nextElementSibling;
+        const orig = br?.tagName === 'BR' ? br.nextElementSibling : null;
+        if (orig?.classList.contains('original_text')) {
+            const pairHtml = pair(orig.innerHTML, trans.innerHTML);
+            br.remove();
+            orig.remove();
+            trans.outerHTML = pairHtml;
+        } else {
+            trans.outerHTML = trans.innerHTML;
+        }
+    }
+    body.querySelectorAll('.original_text').forEach(el => { el.outerHTML = el.innerHTML; });
+
+    return body.innerHTML.trim();
 }
 
 // ─────────────────────────────────────────────
@@ -352,15 +425,21 @@ function findTranslationInChat(msg) {
 }
 
 /**
- * @param {object[]} messages 채팅 메시지 객체들
+ * @param {{msg: object, pairs?: boolean}[]} entries
+ *   pairs: '원문+번역' 모드라서 함께 보기 표시를 문단별 짝으로 쓸 메시지
  * @returns {Promise<{results: Map<object, {text: string, source: string}|null>, dbStatus: string}>}
+ *   source 'pairs' = 함께 보기 표시 원본(HTML) 그대로 → formatMessage 에서 문단별 짝으로 변환
  */
-async function resolveTranslations(messages) {
+async function resolveTranslations(entries) {
     const results = new Map();
     const needDb = [];
 
-    for (const msg of messages) {
+    for (const { msg, pairs } of entries) {
         const found = findTranslationInChat(msg);
+        if (found?.combined && pairs) {
+            results.set(msg, { text: found.text, source: 'pairs' });
+            continue;
+        }
         results.set(msg, found ? { text: found.text, source: found.combined ? 'combined' : found.source } : null);
         if (!found || found.combined) {
             const key = translatorDbKey(msg);
@@ -417,7 +496,12 @@ function formatMessage(i, msg, contentMode, htmlMode, found) {
     const original = applyHtmlMode(msg.mes || '', htmlMode);
 
     let translation = NO_TRANSLATION;
-    if (found?.text) {
+    if (found?.source === 'pairs') {
+        // 함께 보기 → 문단별 [원문 줄 / 번역 줄] (미삭제 모드는 표시 HTML 그대로)
+        translation = htmlMode === 'keep'
+            ? found.text
+            : applyHtmlMode(combinedToPairs(found.text), htmlMode) || EMPTY_AFTER_HTML;
+    } else if (found?.text) {
         translation = applyHtmlMode(found.text, htmlMode) || EMPTY_AFTER_HTML;
     }
 
@@ -457,7 +541,9 @@ async function collectMessages(start, end, modeConf, hiddenMode, htmlMode) {
     }
 
     const { results } = await resolveTranslations(
-        plan.filter(item => item.contentMode !== 'original').map(item => item.msg),
+        plan
+            .filter(item => item.contentMode !== 'original')
+            .map(item => ({ msg: item.msg, pairs: item.contentMode === 'both' })),
     );
 
     // 번역문을 찾는 동안 채팅이 바뀌었으면 결과를 버린다
@@ -674,7 +760,7 @@ async function buildDiagnostics(idx) {
     const key = translatorDbKey(msg);
     const db = await lookupTranslatorDb(key ? [key] : []);
     const dbText = key ? db.map.get(key) : undefined;
-    const { results, dbStatus } = await resolveTranslations([msg]);
+    const { results, dbStatus } = await resolveTranslations([{ msg, pairs: false }]);
     const chosen = results.get(msg);
 
     const lines = [
@@ -684,6 +770,7 @@ async function buildDiagnostics(idx) {
         `원문(mes): ${describeField(msg.mes)}`,
         `display_text: ${describeField(extra.display_text)}${sameAsOriginal(extra.display_text)}${combinedMark(extra.display_text)}`,
         `original_translation_backup: ${describeField(extra.original_translation_backup)}${combinedMark(extra.original_translation_backup)}`,
+        ...(findTranslationInChat(msg)?.combined ? ["※ '함께 보기' 형식: '번역문만'은 아래 출처의 번역만, '원문+번역'은 문단별 [원문 → 번역] 짝으로 나옵니다."] : []),
         `bw_translation: ${describeField(extra.bw_translation)}`,
         `original_text_for_translation: ${describeField(extra.original_text_for_translation)}${asText(extra.original_text_for_translation) ? ` / 원문과 같음: ${yesNo(extra.original_text_for_translation.trim() === (msg.mes || '').trim())}` : ''}`,
         `DB 조회 키: ${key ? (key === msg.mes ? '원문 그대로' : '번역기가 기록한 키') : '없음 (매크로 포함 원문 + 기록된 키 없음)'}`,
