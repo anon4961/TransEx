@@ -17,6 +17,7 @@
 //     - '번역문만' : 번역 부분만
 //     - '원문+번역': 번역기 화면과 같은 순서(접기·펼침 = 번역→원문, 원문 먼저 보기 = 원문→번역)로
 //                    문단별 짝을 한 번만 표시 (원문 전체를 따로 붙이지 않음)
+//                    번역기가 화면에서 빼는 원문 코드블록은 메시지 원문에서 꺼내 짝지어 넣는다
 // ===================================================================
 
 const EXTENSION_NAME = '번역문 내보내기';
@@ -424,6 +425,84 @@ function combinedPairs(parts) {
     return out.trim();
 }
 
+// ─────────────────────────────────────────────
+// 함께 보기(줄별 표시)에서 번역기가 빼 버리는 원문 코드블록 되살리기 — '원문+번역' 전용
+//   번역기는 코드블록 안을 짝짓지 않고 번역문 쪽만 화면에 둔다. (원문 코드블록은 display_text에 없음)
+//   원문 코드블록은 메시지 원문에서 번역기와 같은 규칙(줄 맨 앞 ```)으로 꺼내 순서대로 짝짓는다.
+//   - 개수가 같으면 : 번역 코드블록 바로 옆 (번역기 순서: 접기·펼침 = 번역 먼저, 원문 먼저 보기 = 원문 먼저)
+//   - 개수가 다르면 : 짐작해서 짝짓지 않고 메시지 끝에 [원문 코드블록]으로 붙인다
+//   - 번역과 글자까지 같은 코드블록(번역 안 된 상태창 등)은 한 번만
+//   통째 표시는 [원문]에 코드블록까지 이미 들어 있어 손대지 않는다.
+// ─────────────────────────────────────────────
+
+const RE_FENCE_LINE = /^\s*`{3,}/;
+const ORIGINAL_CODE_LABEL = '[원문 코드블록]';
+
+/** @returns {{start: number, end: number, text: string}[]} 닫히지 않은 ``` 는 끝까지 (번역기와 동일) */
+function findCodeBlocks(text) {
+    const blocks = [];
+    let pos = 0;
+    let open = -1;
+    for (const line of text.split('\n')) {
+        const lineEnd = pos + line.length;
+        if (RE_FENCE_LINE.test(line)) {
+            if (open === -1) {
+                open = pos;
+            } else {
+                blocks.push({ start: open, end: lineEnd });
+                open = -1;
+            }
+        }
+        pos = lineEnd + 1;
+    }
+    if (open !== -1) blocks.push({ start: open, end: text.length });
+    return blocks.map(block => ({ ...block, text: text.slice(block.start, block.end) }));
+}
+
+/** @returns {{origBlocks: string[], transBlocks: object[], matched: boolean}|null} 손댈 것이 없으면 null */
+function planOriginalCodeBlocks(parts, msg) {
+    if (parts.some(part => typeof part !== 'string' && part.whole)) return null;
+    const original = asText(msg.extra?.original_text_for_translation) ?? asText(msg.mes);
+    if (!original) return null;
+    const origBlocks = findCodeBlocks(original.replace(/\r\n?/g, '\n')).map(block => block.text);
+    if (!origBlocks.length) return null;
+    // 코드블록은 짝(문단) 사이의 '그대로 둘 부분'에만 있다 (번역기가 코드블록 안은 짝짓지 않음)
+    const transBlocks = parts.flatMap((part, idx) => (typeof part === 'string'
+        ? findCodeBlocks(part).map(block => ({ ...block, idx }))
+        : []));
+    return { origBlocks, transBlocks, matched: origBlocks.length === transBlocks.length };
+}
+
+function withOriginalCodeBlocks(parts, msg) {
+    const plan = planOriginalCodeBlocks(parts, msg);
+    if (!plan) return parts;
+    const { origBlocks, transBlocks, matched } = plan;
+    const same = (a, b) => a.trim() === b.trim();
+    const out = parts.slice();
+
+    if (matched) {
+        const paired = parts.find(part => typeof part !== 'string' && part.kind !== 'lone');
+        const origFirst = paired?.first === 'orig';
+        // 뒤쪽부터 끼워 넣어 앞쪽 코드블록 위치가 밀리지 않게
+        for (let k = transBlocks.length - 1; k >= 0; k--) {
+            const block = transBlocks[k];
+            const orig = origBlocks[k];
+            if (same(block.text, orig)) continue;
+            const text = out[block.idx];
+            out[block.idx] = origFirst
+                ? `${text.slice(0, block.start)}${orig}\n\n${text.slice(block.start)}`
+                : `${text.slice(0, block.end)}\n\n${orig}${text.slice(block.end)}`;
+        }
+        return out;
+    }
+
+    const leftover = origBlocks.filter(orig => !transBlocks.some(block => same(block.text, orig)));
+    if (!leftover.length) return out;
+    const last = out.length - 1;
+    out[last] = `${out[last].trimEnd()}\n\n${ORIGINAL_CODE_LABEL}\n${leftover.join('\n\n')}`;
+    return out;
+}
+
 const UNIT_KIND_LABEL = {
     unfolded: '펼침 방식',
     folded: '접기 방식',
@@ -433,6 +512,16 @@ const UNIT_KIND_LABEL = {
     joined: '통째 이어붙임(문단 수 불일치·보호 블록 있음)',
     dom: '기타 형식(일반 해석)',
 };
+
+/** 진단용: 원문 코드블록 처리 방식 (해당 없으면 빈 배열) */
+function describeCodeBlocks(parts, msg) {
+    const plan = planOriginalCodeBlocks(parts, msg);
+    if (!plan) return [];
+    const how = plan.matched
+        ? '번역 코드블록 옆에 짝지음 (같은 내용은 한 번만)'
+        : `개수가 달라 끝에 ${ORIGINAL_CODE_LABEL}으로 붙임`;
+    return [`→ 원문 코드블록: 원문 ${plan.origBlocks.length}개 / 번역 ${plan.transBlocks.length}개 → ${how}`];
+}
 
 /** 진단용 요약: "펼침 방식 41개 · 짝 없는 줄 1개 / 번역→원문 순" */
 function describeCombined(parts) {
@@ -673,7 +762,7 @@ function formatMessage(i, msg, contentMode, htmlMode, found) {
     }
     if (contentMode === 'both' && found?.parts) {
         // '함께 보기' 표시: 번역기 화면과 같은 순서로 문단별 짝을 한 번만 (원문 전체를 따로 붙이지 않음)
-        const pairs = applyHtmlMode(combinedPairs(found.parts), htmlMode) || EMPTY_AFTER_HTML;
+        const pairs = applyHtmlMode(combinedPairs(withOriginalCodeBlocks(found.parts, msg)), htmlMode) || EMPTY_AFTER_HTML;
         return [`${header}\n${pairs}\n`];
     }
 
@@ -947,6 +1036,7 @@ async function buildDiagnostics(idx) {
         `→ 번역문 앞부분: ${chosen ? describeField(chosen.text) : '-'}`,
         ...(chosen?.parts ? [
             `→ 함께 보기 형식: ${describeCombined(chosen.parts)}`,
+            ...describeCodeBlocks(chosen.parts, msg),
             "※ '번역문만'은 번역 부분만, '원문+번역'은 번역기 화면과 같은 순서로 문단별 짝이 한 번만 나옵니다. (번역기용 태그는 어떤 HTML 옵션에서도 빠짐)",
         ] : []),
     ];
